@@ -12,16 +12,19 @@ Config.set(
 )
 
 from kivy.app import App
+from kivy.animation import Animation
 from kivy.clock import Clock
 from kivy.core.window import Keyboard, Window
+from kivy.graphics import Color, Rectangle
 from kivy.graphics.texture import Texture
 from kivy.metrics import dp
+from kivy.properties import NumericProperty
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.image import Image
 from kivy.uix.label import Label
-from kivy.uix.popup import Popup
+from kivy.uix.screenmanager import Screen, ScreenManager, SlideTransition
 
 
 
@@ -97,7 +100,6 @@ def fit_to_area(frame, width, height):
     return canvas
 
 # Function for side-by-side camera feeds.
-
 def split_screen(frame1, frame2, width, height):
     width = max(int(width), 2)
     height = max(int(height), 1)
@@ -165,7 +167,6 @@ def create_file_name(camera_number, file_type):
 
     return output_directory / file_name
 
-
 # Function to save an image from a specified camera.
 def save_image(camera_number):
     if camera_number not in latest_frames:
@@ -207,7 +208,6 @@ def save_image(camera_number):
     )
     return False
 
-
 # Get the FPS reported by a camera.
 def get_camera_fps(camera_number):
     if camera_number == 1:
@@ -237,7 +237,6 @@ def get_camera_fps(camera_number):
         return 30.0
 
     return fps
-
 
 # Function to start recording a specified camera.
 def start_recording(camera_number):
@@ -309,7 +308,6 @@ def start_recording(camera_number):
 
     return True
 
-
 # Function to stop recording a specified camera.
 def stop_recording(camera_number):
     if camera_number not in video_writers:
@@ -357,51 +355,23 @@ if not camera2.isOpened():
     camera1.release()
     raise SystemExit
 
-# class for handling downward swipe for pop-up
-class SwipeDismissPopup(Popup):
-    SWIPE_DISTANCE = dp(60)
-    SWIPE_AXIS_RATIO = 1.2
 
-    def on_touch_down(self, touch):
-        if self.collide_point(*touch.pos):
-            touch.ud["popup_swipe_start"] = touch.pos
 
-        return super().on_touch_down(touch)
-
-    def on_touch_up(self, touch):
-        start_position = touch.ud.get(
-            "popup_swipe_start"
-        )
-
-        if start_position is not None:
-            start_x, start_y = start_position
-            end_x, end_y = touch.pos
-
-            delta_x = end_x - start_x
-            delta_y = end_y - start_y
-
-            horizontal_distance = abs(delta_x)
-            vertical_distance = abs(delta_y)
-
-            # Downward swipe
-            if (
-                delta_y <= -self.SWIPE_DISTANCE
-                and vertical_distance >= (
-                    horizontal_distance * self.SWIPE_AXIS_RATIO
-                )
-            ):
-                self.dismiss()
-                return True
-
-        return super().on_touch_up(touch)
-        
-        
 class CameraViewer(FloatLayout):
     # Minimum distance a touch/mouse drag must travel to count as a swipe.
     SWIPE_DISTANCE = dp(60)
 
     # A gesture must favor one axis by this ratio before it is treated as a swipe.
     SWIPE_AXIS_RATIO = 1.2
+    TAP_DISTANCE = dp(20)
+
+    # Animation durations in seconds.
+    SCREEN_TRANSITION_DURATION = 0.25
+    MENU_TRANSITION_DURATION = 0.25
+
+    # Kivy animates this property from 0 (hidden) to 1 (fully visible).
+    # A normalized value keeps the animation independent of screen dimensions.
+    menu_progress = NumericProperty(0.0)
 
     # Horizontal order of the three display modes.
     DISPLAY_MODES = [
@@ -413,26 +383,45 @@ class CameraViewer(FloatLayout):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
 
-        # Default display mode
-        self.mode = "split"
-
-        # The Kivy Image widget replaces cv2.imshow().
-        self.camera_image = Image(
-            size_hint=(1, 1),
-            pos_hint={
-                "x": 0,
-                "y": 0
-            },
-            fit_mode="fill"
+        # Each camera view has its own Screen, Image and reusable texture.
+        self.screen_manager = ScreenManager(
+            transition=SlideTransition(
+                duration=self.SCREEN_TRANSITION_DURATION
+            )
         )
+        self.add_widget(self.screen_manager)
 
-        self.add_widget(
-            self.camera_image
+        self.camera_images = {}
+        self.display_textures = {}
+
+        # Add split first so it is shown at launch without a startup animation.
+        # DISPLAY_MODES still determines the left/right navigation order.
+        for mode in ("split", "camera1", "camera2"):
+            screen = Screen(name=mode)
+            image = Image(
+                size_hint=(1, 1),
+                fit_mode="fill"
+            )
+
+            self.camera_images[mode] = image
+            screen.add_widget(image)
+            self.screen_manager.add_widget(screen)
+
+        self.screen_manager.current = "split"
+
+        # The menu is a child of this FloatLayout, above the ScreenManager.
+        self.options_panel = None
+        self.options_camera_number = None
+        self.options_buttons = []
+        self.recording_button = None
+        self.options_closing = False
+
+        # Recalculate the menu position whenever its animation or size changes.
+        self.bind(
+            menu_progress=self.position_options_menu,
+            pos=self.position_options_menu,
+            size=self.position_options_menu
         )
-
-        # Reuse one Texture when the displayed frame size stays the same.
-        self.display_texture = None
-        self.display_texture_size = None
 
         # Kivy keyboard events replace cv2.waitKeyEx().
         Window.bind(
@@ -445,6 +434,11 @@ class CameraViewer(FloatLayout):
             self.update_frames,
             0
         )
+
+    @property
+    def mode(self):
+        # ScreenManager is now the single source of truth for the current view.
+        return self.screen_manager.current
 
     def update_frames(self, _delta_time):
 
@@ -482,57 +476,40 @@ class CameraViewer(FloatLayout):
                 frame2
             )
 
-        display_width = max(
-            int(self.camera_image.width),
-            1
-        )
+        # During a slide, render both the incoming and outgoing screens.
+        # Both use the same original camera frames, so we never read or record
+        # a camera twice per update.
+        modes_to_render = [self.mode]
+        transition = self.screen_manager.transition
 
-        display_height = max(
-            int(self.camera_image.height),
-            1
-        )
+        if transition.is_active and transition.screen_out is not None:
+            outgoing_mode = transition.screen_out.name
+            if outgoing_mode not in modes_to_render:
+                modes_to_render.append(outgoing_mode)
 
-        if self.mode == "split":
-            display_frame = split_screen(
-                frame1,
-                frame2,
-                display_width,
-                display_height
-            )
+        for mode in modes_to_render:
+            self.render_view(mode, frame1, frame2)
 
-        elif self.mode == "camera1":
-            display_frame = full_screen(
-                1,
-                frame1,
-                frame2,
-                display_width,
-                display_height
-            )
+        self.refresh_recording_button()
 
-        elif self.mode == "camera2":
-            display_frame = full_screen(
-                2,
-                frame1,
-                frame2,
-                display_width,
-                display_height
-            )
+    def render_view(self, mode, frame1, frame2):
+        # The manager's size is valid even for a Screen that is not yet visible.
+        width = max(int(self.screen_manager.width), 2)
+        height = max(int(self.screen_manager.height), 1)
 
+        if mode == "split":
+            display_frame = split_screen(frame1, frame2, width, height)
+        elif mode == "camera1":
+            display_frame = full_screen(1, frame1, frame2, width, height)
+        elif mode == "camera2":
+            display_frame = full_screen(2, frame1, frame2, width, height)
         else:
-            print(
-                f"Invalid display mode: "
-                f"{self.mode}"
-            )
-            self.mode = "split"
             return
 
-
-        self.show_frame(
-            display_frame
-        )
+        self.show_frame(display_frame, mode)
 
     # Convert an OpenCV BGR frame into a Kivy Texture and display it.
-    def show_frame(self, frame):
+    def show_frame(self, frame, mode):
 
         rgb_frame = cv2.cvtColor(
             frame,
@@ -551,86 +528,144 @@ class CameraViewer(FloatLayout):
             frame_height
         )
 
-        if (
-            self.display_texture is None
-            or self.display_texture_size != texture_size
-        ):
-            self.display_texture = Texture.create(
+        # A separate texture for each screen lets both views remain live during a transition. Only recreate a texture when its size changes.
+        texture = self.display_textures.get(mode)
+
+        if texture is None or tuple(texture.size) != texture_size:
+            texture = Texture.create(
                 size=texture_size,
                 colorfmt="rgb"
             )
+            self.display_textures[mode] = texture
 
-            self.display_texture_size = texture_size
-
-        self.display_texture.blit_buffer(
+        texture.blit_buffer(
             rgb_frame.tobytes(),
             colorfmt="rgb",
             bufferfmt="ubyte"
         )
 
-        self.camera_image.texture = self.display_texture
-        
-        self.camera_image.canvas.ask_update()
+        image = self.camera_images[mode]
+        image.texture = texture
 
-    # Remember where a touch/mouse drag started.
+        # Keep the redraw fix: changing pixels in a reused texture alone does not necessarily request a redraw.
+        image.canvas.ask_update()
+
+    # Handle gestures over the ScreenManager and the options panel.
+    # A touch that starts on the menu is always a menu gesture, never a camera navigation gesture. This also prevents a swipe over a button from accidentally taking a screenshot or changing recording state.
     def on_touch_down(self, touch):
+        if not self.collide_point(*touch.pos):
+            return super().on_touch_down(touch)
 
-        if self.camera_image.collide_point(*touch.pos):
-            touch.ud["camera_viewer_start"] = touch.pos
+        if getattr(touch, "is_mouse_scrolling", False):
             return True
 
-        return super().on_touch_down(touch)
+        if self.screen_manager.transition.is_active or self.options_closing:
+            return True
 
-    # Interpret horizontal and upward swipes.
+        panel = self.options_panel
+        button = None
+
+        if panel is not None:
+            # Ignore input while the panel is sliding into place.
+            if self.menu_progress < 0.999:
+                return True
+
+            for candidate in self.options_buttons:
+                if candidate.collide_point(*touch.pos):
+                    button = candidate
+                    button.state = "down"
+                    break
+
+        touch.ud["camera_viewer_gesture"] = {
+            "start": tuple(touch.pos),
+            "mode": self.mode,
+            "panel": panel,
+            "button": button
+        }
+
+        # Grabbing the touch ensures we receive the release event, even if the finger moves outside the widget before being released.
+        touch.grab(self)
+        return True
+
+    def on_touch_move(self, touch):
+        if "camera_viewer_gesture" in touch.ud:
+            return True
+
+        return super().on_touch_move(touch)
+
     def on_touch_up(self, touch):
+        gesture = touch.ud.get("camera_viewer_gesture")
 
-        start_position = touch.ud.get(
-            "camera_viewer_start"
-        )
-
-        if start_position is None:
+        if gesture is None:
             return super().on_touch_up(touch)
 
-        start_x, start_y = start_position
-        end_x, end_y = touch.pos
+        # Kivy can deliver a normal event and a grabbed event. Process only the grabbed release so one physical gesture cannot switch twice.
+        if touch.grab_current is not self:
+            return True
 
+        touch.ungrab(self)
+        touch.ud.pop("camera_viewer_gesture", None)
+
+        start_x, start_y = gesture["start"]
+        end_x, end_y = touch.pos
         delta_x = end_x - start_x
         delta_y = end_y - start_y
-
         horizontal_distance = abs(delta_x)
         vertical_distance = abs(delta_y)
 
-        # Horizontal swipe:
-        # camera1 <-> split <-> camera2
-        if (
+        is_horizontal = (
             horizontal_distance >= self.SWIPE_DISTANCE
-            and horizontal_distance >= (
-                vertical_distance * self.SWIPE_AXIS_RATIO
-            )
-        ):
-            self.handle_horizontal_swipe(
-                delta_x
-            )
-            return True
-
-        # Upward swipe:
-        # Open options for the camera that was swiped upward.
-        if (
+            and horizontal_distance >= vertical_distance * self.SWIPE_AXIS_RATIO
+        )
+        is_upward = (
             delta_y >= self.SWIPE_DISTANCE
-            and vertical_distance >= (
-                horizontal_distance * self.SWIPE_AXIS_RATIO
-            )
-        ):
-            camera_number = self.camera_at_position(
-                start_x
-            )
+            and vertical_distance >= horizontal_distance * self.SWIPE_AXIS_RATIO
+        )
+        is_downward = (
+            delta_y <= -self.SWIPE_DISTANCE
+            and vertical_distance >= horizontal_distance * self.SWIPE_AXIS_RATIO
+        )
+        is_tap = (
+            horizontal_distance < self.TAP_DISTANCE
+            and vertical_distance < self.TAP_DISTANCE
+        )
 
-            if camera_number is not None:
-                self.show_camera_options(
-                    camera_number
-                )
+        panel = gesture["panel"]
+        button = gesture["button"]
+
+        if button is not None:
+            button.state = "normal"
+
+        if panel is not None:
+            # Ignore an old touch if its menu has already closed/reopened.
+            if self.options_panel is not panel or self.options_closing:
+                return True
+
+            if is_downward:
+                self.close_camera_options()
+            elif is_tap:
+                if button is not None and button.collide_point(*touch.pos):
+                    # Only a genuine tap triggers the bound button action.
+                    button.trigger_action(duration=0)
+                elif not panel.collide_point(start_x, start_y):
+                    # Like the old Popup's auto_dismiss, tapping outside closes it.
+                    self.close_camera_options()
 
             return True
+
+        if (
+            self.options_panel is not None
+            or self.screen_manager.transition.is_active
+            or gesture["mode"] != self.mode
+        ):
+            return True
+
+        if is_horizontal:
+            self.handle_horizontal_swipe(delta_x)
+        elif is_upward:
+            camera_number = self.camera_at_position(start_x)
+            if camera_number is not None:
+                self.show_camera_options(camera_number)
 
         return True
 
@@ -643,7 +678,8 @@ class CameraViewer(FloatLayout):
             )
 
         except ValueError:
-            self.mode = "split"
+            # OLD: self.mode = "split"
+            self.switch_view("split")
             return
 
         if delta_x < 0:
@@ -660,9 +696,33 @@ class CameraViewer(FloatLayout):
                 0
             )
 
-        self.mode = self.DISPLAY_MODES[
-            new_index
-        ]
+        self.switch_view(self.DISPLAY_MODES[new_index])
+
+    def switch_view(self, new_mode):
+        # All navigation (swipes and keyboard) uses the same transition.
+        if new_mode not in self.DISPLAY_MODES or new_mode == self.mode:
+            return
+
+        transition = self.screen_manager.transition
+
+        # Avoid overlapping animations and accidental double swipes.
+        if transition.is_active:
+            return
+
+        # Prepare the new screen before its first animated frame, avoiding a blank or stale image at the start of the transition.
+        if latest_frames[1] is not None and latest_frames[2] is not None:
+            self.render_view(new_mode, latest_frames[1], latest_frames[2])
+
+        current_index = self.DISPLAY_MODES.index(self.mode)
+        new_index = self.DISPLAY_MODES.index(new_mode)
+        transition.direction = (
+            "left" if new_index > current_index else "right"
+        )
+
+        if self.options_panel is not None:
+            self.close_camera_options()
+
+        self.screen_manager.current = new_mode
 
     # Return which camera camera mode for upward swipe
     def camera_at_position(self, x_position):
@@ -683,107 +743,150 @@ class CameraViewer(FloatLayout):
 
         return None
 
-    # Touch control handling 
-    def show_camera_options(self, camera_number):
 
-        options_layout = BoxLayout(
+    def show_camera_options(self, camera_number):
+        if (
+            camera_number not in video_writers
+            or self.options_panel is not None
+            or self.screen_manager.transition.is_active
+        ):
+            return
+
+        # A BoxLayout overlay slides up from below the screen.
+        panel = BoxLayout(
             orientation="vertical",
-            padding=dp(16),
-            spacing=dp(12)
+            size_hint=(None, None),
+            padding=dp(12),
+            spacing=dp(8)
         )
+
+        with panel.canvas.before:
+            Color(0.09, 0.10, 0.12, 0.97)
+            background = Rectangle(pos=panel.pos, size=panel.size)
+
+        def update_background(widget, _value):
+            background.pos = widget.pos
+            background.size = widget.size
+
+        panel.bind(pos=update_background, size=update_background)
 
         camera_label = Label(
-            text=f"Camera {camera_number}",
-            size_hint_y=None,
-            height=dp(42)
+            text=f"Camera {camera_number} Options",
+            size_hint_y=0.65
         )
+        screenshot_button = Button(text="Save Screenshot")
+        recording_button = Button()
+        close_button = Button(text="Close")
 
-        screenshot_button = Button(
-            text="Save Screenshot",
-            size_hint_y=None,
-            height=dp(64)
-        )
-
-        if video_writers[camera_number] is None:
-            recording_button_text = "Start Recording"
-        else:
-            recording_button_text = "Stop Recording"
-
-        recording_button = Button(
-            text=recording_button_text,
-            size_hint_y=None,
-            height=dp(64)
-        )
-
-        close_button = Button(
-            text="Close",
-            size_hint_y=None,
-            height=dp(56)
-        )
-
-        options_layout.add_widget(
-            camera_label
-        )
-        options_layout.add_widget(
-            screenshot_button
-        )
-        options_layout.add_widget(
-            recording_button
-        )
-        options_layout.add_widget(
-            close_button
-        )
-
-        popup = SwipeDismissPopup(
-            title=f"Camera {camera_number} Options",
-            content=options_layout,
-            size_hint=(0.82, 0.78),
-            auto_dismiss=True
-        )
+        panel.add_widget(camera_label)
+        panel.add_widget(screenshot_button)
+        panel.add_widget(recording_button)
+        panel.add_widget(close_button)
 
         screenshot_button.bind(
             on_release=lambda _button: self.handle_screenshot_option(
-                camera_number,
-                popup
+                camera_number
             )
         )
-
         recording_button.bind(
             on_release=lambda _button: self.handle_recording_option(
-                camera_number,
-                popup
+                camera_number
             )
         )
-
         close_button.bind(
-            on_release=lambda _button: popup.dismiss()
+            on_release=lambda _button: self.close_camera_options()
         )
 
-        popup.open()
+        self.options_panel = panel
+        self.options_camera_number = camera_number
+        self.options_buttons = [
+            screenshot_button,
+            recording_button,
+            close_button
+        ]
+        self.recording_button = recording_button
+        self.options_closing = False
 
-    # Save a screenshot and close the options popup
-    def handle_screenshot_option(self, camera_number, popup):
+        self.refresh_recording_button()
 
-        save_image(
-            camera_number
-        )
+        # Position the panel just below the display before adding it.
+        self.menu_progress = 0.0
+        self.position_options_menu()
+        self.add_widget(panel)
 
-        popup.dismiss()
+        # Animate the normalized progress, which updates the panel's y value.
+        Animation(
+            menu_progress=1.0,
+            duration=self.MENU_TRANSITION_DURATION,
+            t="out_cubic"
+        ).start(self)
 
-    # Start or stop recording, depending on the camera's current state.
-    def handle_recording_option(self, camera_number, popup):
+    def position_options_menu(self, *_args):
+        if self.options_panel is None:
+            return
 
-        if video_writers[camera_number] is None:
-            start_recording(
-                camera_number
-            )
+        panel = self.options_panel
 
+        # Fit the menu on a small display while keeping the video visible.
+        panel.width = self.width
+        panel.height = min(dp(300), self.height * 0.78)
+        panel.x = self.x
+
+        # At progress 0, the panel's top is at the bottom of the window.
+        # At progress 1, the panel's bottom is at the bottom of the window.
+        panel.y = self.y - panel.height * (1.0 - self.menu_progress)
+
+    def refresh_recording_button(self):
+        if self.recording_button is None:
+            return
+
+        if video_writers[self.options_camera_number] is None:
+            text = "Start Recording"
         else:
-            stop_recording(
-                camera_number
-            )
+            text = "Stop Recording"
 
-        popup.dismiss()
+        # Also reflects recording changes made using keyboard shortcuts.
+        if self.recording_button.text != text:
+            self.recording_button.text = text
+
+    def close_camera_options(self):
+        if self.options_panel is None or self.options_closing:
+            return
+
+        self.options_closing = True
+
+        # Cancel the opening animation if necessary, then reverse it.
+        Animation.cancel_all(self, "menu_progress")
+        animation = Animation(
+            menu_progress=0.0,
+            duration=self.MENU_TRANSITION_DURATION,
+            t="in_cubic"
+        )
+        animation.bind(on_complete=self.remove_options_menu)
+        animation.start(self)
+
+    def remove_options_menu(self, *_args):
+        # Remove the widget only after it has completely slid off-screen.
+        if self.options_panel is not None:
+            self.remove_widget(self.options_panel)
+
+        self.options_panel = None
+        self.options_camera_number = None
+        self.options_buttons = []
+        self.recording_button = None
+        self.options_closing = False
+
+    def handle_screenshot_option(self, camera_number):
+        save_image(camera_number)
+        self.close_camera_options()
+
+    def handle_recording_option(self, camera_number):
+        if video_writers[camera_number] is None:
+            start_recording(camera_number)
+        else:
+            stop_recording(camera_number)
+
+        self.close_camera_options()
 
     def handle_key_down(
         self,
@@ -799,15 +902,18 @@ class CameraViewer(FloatLayout):
             return True
 
         if key == Keyboard.keycodes["s"]:
-            self.mode = "split"
+            # OLD: self.mode = "split"
+            self.switch_view("split")
             return True
 
         if key == Keyboard.keycodes["a"]:
-            self.mode = "camera1"
+            # OLD: self.mode = "camera1"
+            self.switch_view("camera1")
             return True
 
         if key == Keyboard.keycodes["d"]:
-            self.mode = "camera2"
+            # OLD: self.mode = "camera2"
+            self.switch_view("camera2")
             return True
 
         if key == Keyboard.keycodes["z"]:
@@ -846,6 +952,10 @@ class CameraViewer(FloatLayout):
         Window.unbind(
             on_key_down=self.handle_key_down
         )
+
+        # Stop the panel animation and clear its widgets during shutdown.
+        Animation.cancel_all(self, "menu_progress")
+        self.remove_options_menu()
 
 class RaspberryPiCameraViewerApp(App):
     def build(self):
